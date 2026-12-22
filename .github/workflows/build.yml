@@ -1,0 +1,1797 @@
+name: Build KGPK Widget APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Generate Android project and build APK
+        run: |
+          set -euo pipefail
+
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          PLATFORM_DIR=$(find "$SDK/platforms" -maxdepth 1 -type d -name "android-*" | grep -E '/android-[0-9]+$' | sort -V | tail -n 1)
+          BT=$(find "$SDK/build-tools" -maxdepth 1 -type d | grep -E '/[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
+          ANDROID_JAR="$PLATFORM_DIR/android.jar"
+
+          echo "SDK=$SDK"
+          echo "PLATFORM_DIR=$PLATFORM_DIR"
+          echo "BT=$BT"
+
+          mkdir -p proj/src/ru/kgpk/widget
+          mkdir -p proj/res/drawable proj/res/layout proj/res/values proj/res/xml proj/res/mipmap-xxhdpi
+          mkdir -p build/classes build/dex
+
+          # Generate crisp 144x144 launcher icon PNG (pure stdlib Python)
+          python3 - << 'PYEOF'
+          import struct, zlib
+
+          w, h = 144, 144
+          rows = []
+          for y in range(h):
+              row = bytearray()
+              for x in range(w):
+                  # rounded square mask
+                  r = 28
+                  inside = True
+                  for cx, cy in ((r, r), (w - 1 - r, r), (r, h - 1 - r), (w - 1 - r, h - 1 - r)):
+                      dx = x - cx
+                      dy = y - cy
+                      if ((x < r or x > w - 1 - r) and (y < r or y > h - 1 - r)) and (dx * dx + dy * dy > r * r):
+                          inside = False
+                          break
+                  if not inside:
+                      row.extend((0, 0, 0, 0))
+                  else:
+                      # dark background
+                      col = (14, 14, 18, 255)
+                      # subtle border
+                      if x < 3 or x >= w - 3 or y < 3 or y >= h - 3:
+                          col = (44, 44, 48, 255)
+                      # red header bar
+                      if 26 <= x <= 74 and 32 <= y <= 46:
+                          col = (255, 59, 48, 255)
+                      # three white schedule bars
+                      if 26 <= x <= 118 and 62 <= y <= 74:
+                          col = (255, 255, 255, 255)
+                      if 26 <= x <= 104 and 84 <= y <= 96:
+                          col = (180, 180, 190, 255)
+                      if 26 <= x <= 90 and 106 <= y <= 118:
+                          col = (110, 110, 120, 255)
+                      row.extend(col)
+              rows.append(b"\x00" + bytes(row))
+
+          def chunk(tag, data):
+              return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xffffffff)
+
+          raw = b"".join(rows)
+          png = (
+              b"\x89PNG\r\n\x1a\n"
+              + chunk(b"IHDR", struct.pack("!IIBBBBB", w, h, 8, 6, 0, 0, 0))
+              + chunk(b"IDAT", zlib.compress(raw, 9))
+              + chunk(b"IEND", b"")
+          )
+          with open("proj/res/mipmap-xxhdpi/ic_launcher.png", "wb") as f:
+              f.write(png)
+          PYEOF
+
+          cat << 'EOF' > proj/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="ru.kgpk.widget">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+              <application
+                  android:allowBackup="true"
+                  android:icon="@mipmap/ic_launcher"
+                  android:label="@string/app_name"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:windowSoftInputMode="stateHidden|adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <receiver
+                      android:name=".ScheduleWidgetProvider"
+                      android:exported="true"
+                      android:label="@string/widget_name">
+                      <intent-filter>
+                          <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                          <action android:name="ru.kgpk.widget.ACTION_REFRESH" />
+                          <action android:name="ru.kgpk.widget.ACTION_TICK" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.appwidget.provider"
+                          android:resource="@xml/widget_info" />
+                  </receiver>
+
+              </application>
+          </manifest>
+          EOF
+
+          cat << 'EOF' > proj/res/values/strings.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">Расписание КГПК</string>
+              <string name="widget_name">Расписание ИС-21</string>
+          </resources>
+          EOF
+
+          cat << 'EOF' > proj/res/xml/widget_info.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+              android:minWidth="250dp"
+              android:minHeight="110dp"
+              android:minResizeWidth="180dp"
+              android:minResizeHeight="100dp"
+              android:updatePeriodMillis="1800000"
+              android:initialLayout="@layout/widget_schedule"
+              android:resizeMode="horizontal|vertical"
+              android:widgetCategory="home_screen" />
+          EOF
+
+          cat << 'EOF' > proj/res/drawable/widget_bg.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"
+              android:shape="rectangle">
+              <solid android:color="#FF000000" />
+              <corners android:radius="20dp" />
+              <stroke android:width="1dp" android:color="#FF242428" />
+          </shape>
+          EOF
+
+          cat << 'EOF' > proj/res/drawable/card_bg.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"
+              android:shape="rectangle">
+              <solid android:color="#FF141418" />
+              <corners android:radius="14dp" />
+              <stroke android:width="1dp" android:color="#FF26262C" />
+          </shape>
+          EOF
+
+          cat << 'EOF' > proj/res/drawable/input_bg.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"
+              android:shape="rectangle">
+              <solid android:color="#FF1C1C20" />
+              <corners android:radius="10dp" />
+              <stroke android:width="1dp" android:color="#FF34343A" />
+          </shape>
+          EOF
+
+          cat << 'EOF' > proj/res/drawable/btn_bg.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"
+              android:shape="rectangle">
+              <solid android:color="#FFFF3B30" />
+              <corners android:radius="12dp" />
+          </shape>
+          EOF
+
+          cat << 'EOF' > proj/res/drawable/btn_secondary_bg.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"
+              android:shape="rectangle">
+              <solid android:color="#FF24242A" />
+              <corners android:radius="10dp" />
+              <stroke android:width="1dp" android:color="#FF3A3A44" />
+          </shape>
+          EOF
+
+          cat << 'EOF' > proj/res/drawable/widget_progress.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+              <item android:id="@android:id/background">
+                  <shape android:shape="rectangle">
+                      <corners android:radius="3dp" />
+                      <solid android:color="#FF2C2C30" />
+                  </shape>
+              </item>
+              <item android:id="@android:id/progress">
+                  <clip>
+                      <shape android:shape="rectangle">
+                          <corners android:radius="3dp" />
+                          <solid android:color="#FFFF3B30" />
+                      </shape>
+                  </clip>
+              </item>
+          </layer-list>
+          EOF
+
+          cat << 'EOF' > proj/res/drawable/ic_refresh.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="16dp"
+              android:height="16dp"
+              android:viewportWidth="24"
+              android:viewportHeight="24">
+              <path
+                  android:fillColor="#FFAEAEB2"
+                  android:pathData="M17.65,6.35C16.2,4.9 14.21,4 12,4c-4.42,0 -7.99,3.58 -7.99,8s3.57,8 7.99,8c3.73,0 6.84,-2.55 7.73,-6h-2.08c-0.82,2.33 -3.04,4 -5.65,4 -3.31,0 -6,-2.69 -6,-6s2.69,-6 6,-6c1.66,0 3.14,0.69 4.22,1.78L13,11h7V4l-2.35,2.35z" />
+          </vector>
+          EOF
+
+          cat << 'EOF' > proj/res/drawable/ic_settings.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="16dp"
+              android:height="16dp"
+              android:viewportWidth="24"
+              android:viewportHeight="24">
+              <path
+                  android:fillColor="#FFAEAEB2"
+                  android:pathData="M12,8c1.1,0 2,-0.9 2,-2s-0.9,-2 -2,-2 -2,0.9 -2,2 0.9,2 2,2zM12,10c-1.1,0 -2,0.9 -2,2s0.9,2 2,2 2,-0.9 2,-2 -0.9,-2 -2,-2zM12,16c-1.1,0 -2,0.9 -2,2s0.9,2 2,2 2,-0.9 2,-2 -0.9,-2 -2,-2z" />
+          </vector>
+          EOF
+
+          cat << 'EOF' > proj/res/layout/widget_schedule.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:id="@+id/widget_root"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="@drawable/widget_bg"
+              android:padding="12dp">
+
+              <LinearLayout
+                  android:id="@+id/layout_content"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:orientation="horizontal">
+
+                  <LinearLayout
+                      android:id="@+id/left_col"
+                      android:layout_width="0dp"
+                      android:layout_height="match_parent"
+                      android:layout_weight="1.12"
+                      android:orientation="vertical"
+                      android:paddingEnd="6dp">
+
+                      <LinearLayout
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:orientation="horizontal"
+                          android:gravity="center_vertical">
+
+                          <TextView
+                              android:id="@+id/tv_room"
+                              android:layout_width="wrap_content"
+                              android:layout_height="wrap_content"
+                              android:paddingEnd="5dp"
+                              android:singleLine="true"
+                              android:textColor="#FFE5E5EA"
+                              android:textSize="10.5sp"
+                              android:textStyle="bold" />
+
+                          <TextView
+                              android:id="@+id/tv_status"
+                              android:layout_width="wrap_content"
+                              android:layout_height="wrap_content"
+                              android:singleLine="true"
+                              android:ellipsize="end"
+                              android:textColor="#FFFF3B30"
+                              android:textSize="10.5sp"
+                              android:textStyle="bold" />
+                      </LinearLayout>
+
+                      <TextView
+                          android:id="@+id/tv_hero"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginTop="3dp"
+                          android:maxLines="2"
+                          android:ellipsize="end"
+                          android:lineSpacingMultiplier="0.95"
+                          android:textColor="#FFFFFFFF"
+                          android:textSize="16sp"
+                          android:textStyle="bold" />
+
+                      <TextView
+                          android:id="@+id/tv_sub"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginTop="2dp"
+                          android:singleLine="true"
+                          android:ellipsize="end"
+                          android:textColor="#FF8E8E93"
+                          android:textSize="10sp" />
+
+                      <ProgressBar
+                          android:id="@+id/progress_bar"
+                          style="@android:style/Widget.ProgressBar.Horizontal"
+                          android:layout_width="match_parent"
+                          android:layout_height="5dp"
+                          android:layout_marginTop="6dp"
+                          android:max="100"
+                          android:progress="0"
+                          android:progressDrawable="@drawable/widget_progress" />
+
+                      <TextView
+                          android:id="@+id/tv_bar_caption"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginTop="3dp"
+                          android:singleLine="true"
+                          android:ellipsize="end"
+                          android:textColor="#FFAEAEB2"
+                          android:textSize="9.5sp" />
+
+                      <FrameLayout
+                          android:layout_width="match_parent"
+                          android:layout_height="0dp"
+                          android:layout_weight="1" />
+
+                      <LinearLayout
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:orientation="horizontal"
+                          android:gravity="center_vertical">
+
+                          <TextView
+                              android:id="@+id/tv_next"
+                              android:layout_width="0dp"
+                              android:layout_height="wrap_content"
+                              android:layout_weight="1"
+                              android:singleLine="true"
+                              android:ellipsize="end"
+                              android:textColor="#FFFFFFFF"
+                              android:textSize="10sp"
+                              android:textStyle="bold" />
+
+                          <ImageView
+                              android:id="@+id/btn_refresh"
+                              android:layout_width="18dp"
+                              android:layout_height="18dp"
+                              android:padding="2dp"
+                              android:src="@drawable/ic_refresh"
+                              android:contentDescription="Обновить" />
+
+                          <ImageView
+                              android:id="@+id/btn_settings"
+                              android:layout_width="18dp"
+                              android:layout_height="18dp"
+                              android:layout_marginStart="2dp"
+                              android:padding="2dp"
+                              android:src="@drawable/ic_settings"
+                              android:contentDescription="Настройки" />
+                      </LinearLayout>
+                  </LinearLayout>
+
+                  <LinearLayout
+                      android:id="@+id/right_col"
+                      android:layout_width="0dp"
+                      android:layout_height="match_parent"
+                      android:layout_weight="1.08"
+                      android:orientation="vertical"
+                      android:paddingStart="8dp"
+                      android:gravity="top">
+
+                      <TextView
+                          android:id="@+id/tv_meta"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginBottom="2dp"
+                          android:gravity="end"
+                          android:singleLine="true"
+                          android:ellipsize="end"
+                          android:textColor="#FF636366"
+                          android:textSize="8.5sp" />
+
+                      <TextView
+                          android:id="@+id/tv_pair_1"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginBottom="1.5dp"
+                          android:singleLine="true"
+                          android:ellipsize="end"
+                          android:textColor="#FFE5E5EA"
+                          android:textSize="10sp"
+                          android:textStyle="bold" />
+
+                      <TextView
+                          android:id="@+id/tv_pair_2"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginBottom="1.5dp"
+                          android:singleLine="true"
+                          android:ellipsize="end"
+                          android:textColor="#FFE5E5EA"
+                          android:textSize="10sp"
+                          android:textStyle="bold" />
+
+                      <TextView
+                          android:id="@+id/tv_pair_3"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginBottom="1.5dp"
+                          android:singleLine="true"
+                          android:ellipsize="end"
+                          android:textColor="#FFE5E5EA"
+                          android:textSize="10sp"
+                          android:textStyle="bold" />
+
+                      <TextView
+                          android:id="@+id/tv_pair_4"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginBottom="1.5dp"
+                          android:singleLine="true"
+                          android:ellipsize="end"
+                          android:textColor="#FFE5E5EA"
+                          android:textSize="10sp"
+                          android:textStyle="bold" />
+
+                      <TextView
+                          android:id="@+id/tv_pair_5"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginBottom="1.5dp"
+                          android:singleLine="true"
+                          android:ellipsize="end"
+                          android:textColor="#FFE5E5EA"
+                          android:textSize="10sp"
+                          android:textStyle="bold" />
+
+                      <TextView
+                          android:id="@+id/tv_pair_6"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginBottom="1.5dp"
+                          android:singleLine="true"
+                          android:ellipsize="end"
+                          android:textColor="#FFE5E5EA"
+                          android:textSize="10sp"
+                          android:textStyle="bold" />
+
+                      <TextView
+                          android:id="@+id/tv_pair_7"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginBottom="1.5dp"
+                          android:singleLine="true"
+                          android:ellipsize="end"
+                          android:textColor="#FFE5E5EA"
+                          android:textSize="10sp"
+                          android:textStyle="bold" />
+
+                      <TextView
+                          android:id="@+id/tv_pair_8"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:singleLine="true"
+                          android:ellipsize="end"
+                          android:textColor="#FFE5E5EA"
+                          android:textSize="10sp"
+                          android:textStyle="bold" />
+                  </LinearLayout>
+              </LinearLayout>
+
+              <LinearLayout
+                  android:id="@+id/layout_empty"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:orientation="vertical"
+                  android:gravity="center"
+                  android:visibility="gone">
+
+                  <TextView
+                      android:id="@+id/tv_empty_title"
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:gravity="center"
+                      android:text="Выходные"
+                      android:textColor="#FFFFFFFF"
+                      android:textSize="20sp"
+                      android:textStyle="bold" />
+
+                  <TextView
+                      android:id="@+id/tv_empty_sub"
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="4dp"
+                      android:gravity="center"
+                      android:textColor="#FF8E8E93"
+                      android:textSize="10.5sp" />
+
+                  <TextView
+                      android:id="@+id/tv_empty_meta"
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="8dp"
+                      android:gravity="center"
+                      android:textColor="#FF636366"
+                      android:textSize="9sp" />
+              </LinearLayout>
+          </FrameLayout>
+          EOF
+
+          cat << 'EOF' > proj/src/ru/kgpk/widget/Prefs.java
+          package ru.kgpk.widget;
+
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import java.util.Locale;
+
+          public class Prefs {
+              private static final String NAME = "kgpk_prefs";
+              public static final String DEFAULT_GROUP = "ИС-21";
+              public static final String[] DEFAULT_BELLS = new String[]{
+                  "08:30-10:00",
+                  "10:10-11:40",
+                  "12:10-13:40",
+                  "13:50-15:20",
+                  "15:30-17:00",
+                  "17:10-18:40",
+                  "18:50-20:20",
+                  "20:30-22:00"
+              };
+
+              private static SharedPreferences sp(Context ctx) {
+                  return ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE);
+              }
+
+              public static String getGroup(Context ctx) {
+                  String g = sp(ctx).getString("group", DEFAULT_GROUP);
+                  return (g == null || g.trim().isEmpty()) ? DEFAULT_GROUP : g.trim();
+              }
+
+              public static String getBell(Context ctx, int pairNum) {
+                  int idx = Math.max(0, Math.min(DEFAULT_BELLS.length - 1, pairNum - 1));
+                  String v = sp(ctx).getString("bell_" + (idx + 1), DEFAULT_BELLS[idx]);
+                  return (v == null || v.trim().isEmpty()) ? DEFAULT_BELLS[idx] : v.trim();
+              }
+
+              public static int[] getSafeBell(Context ctx, int pairNum) {
+                  int[] parsed = parseBell(getBell(ctx, pairNum));
+                  if (parsed != null) return parsed;
+                  int idx = Math.max(0, Math.min(DEFAULT_BELLS.length - 1, pairNum - 1));
+                  int[] fallback = parseBell(DEFAULT_BELLS[idx]);
+                  return fallback != null ? fallback : new int[]{8 * 60 + 30, 10 * 60};
+              }
+
+              public static boolean isAutoSwitch(Context ctx) {
+                  return sp(ctx).getBoolean("auto_switch", true);
+              }
+
+              public static String getSwitchTime(Context ctx) {
+                  String v = sp(ctx).getString("switch_time", "16:30");
+                  return parseMinutes(v) >= 0 ? v.trim() : "16:30";
+              }
+
+              public static String getSunSwitch(Context ctx) {
+                  String v = sp(ctx).getString("sun_switch", "16:00");
+                  return parseMinutes(v) >= 0 ? v.trim() : "16:00";
+              }
+
+              public static boolean isShorten(Context ctx) {
+                  return sp(ctx).getBoolean("shorten_names", true);
+              }
+
+              public static String getCachedJson(Context ctx) {
+                  String s = sp(ctx).getString("cached_json", "");
+                  return s == null ? "" : s;
+              }
+
+              public static long getLastFetchTs(Context ctx) {
+                  return sp(ctx).getLong("last_fetch_ts", 0L);
+              }
+
+              public static String getLastError(Context ctx) {
+                  String s = sp(ctx).getString("last_error", "");
+                  return s == null ? "" : s;
+              }
+
+              public static void saveCache(Context ctx, String json, long ts) {
+                  sp(ctx).edit()
+                      .putString("cached_json", json)
+                      .putLong("last_fetch_ts", ts)
+                      .putString("last_error", "")
+                      .apply();
+              }
+
+              public static void saveError(Context ctx, String err) {
+                  sp(ctx).edit()
+                      .putString("last_error", err == null ? "Ошибка" : err)
+                      .apply();
+              }
+
+              public static void saveSettings(
+                  Context ctx,
+                  String group,
+                  boolean shorten,
+                  boolean autoSwitch,
+                  String switchTime,
+                  String sunSwitch,
+                  String[] bells
+              ) {
+                  SharedPreferences.Editor ed = sp(ctx).edit();
+                  ed.putString("group", group.trim().isEmpty() ? DEFAULT_GROUP : group.trim());
+                  ed.putBoolean("shorten_names", shorten);
+                  ed.putBoolean("auto_switch", autoSwitch);
+                  ed.putString("switch_time", switchTime.trim());
+                  ed.putString("sun_switch", sunSwitch.trim());
+                  for (int i = 0; i < DEFAULT_BELLS.length && i < bells.length; i++) {
+                      ed.putString("bell_" + (i + 1), bells[i].trim());
+                  }
+                  ed.apply();
+              }
+
+              public static int parseMinutes(String s) {
+                  if (s == null) return -1;
+                  String clean = s.trim();
+                  String[] parts = clean.split(":");
+                  if (parts.length != 2) return -1;
+                  try {
+                      int h = Integer.parseInt(parts[0].trim());
+                      int m = Integer.parseInt(parts[1].trim());
+                      if (h < 0 || h > 23 || m < 0 || m > 59) return -1;
+                      return h * 60 + m;
+                  } catch (Exception e) {
+                      return -1;
+                  }
+              }
+
+              public static int[] parseBell(String range) {
+                  if (range == null) return null;
+                  String clean = range.replace('\u2013', '-').replace('\u2014', '-').replace(" ", "");
+                  String[] parts = clean.split("-");
+                  if (parts.length != 2) return null;
+                  int s = parseMinutes(parts[0]);
+                  int e = parseMinutes(parts[1]);
+                  if (s < 0 || e <= s) return null;
+                  return new int[]{s, e};
+              }
+
+              public static String formatTime(int totalMin) {
+                  int m = Math.max(0, totalMin);
+                  return String.format(Locale.US, "%02d:%02d", m / 60, m % 60);
+              }
+          }
+          EOF
+
+          cat << 'EOF' > proj/src/ru/kgpk/widget/ScheduleParser.java
+          package ru.kgpk.widget;
+
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+          import java.io.BufferedReader;
+          import java.io.InputStream;
+          import java.io.InputStreamReader;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.net.URLEncoder;
+          import java.util.ArrayList;
+          import java.util.Collections;
+          import java.util.Comparator;
+          import java.util.HashSet;
+          import java.util.List;
+          import java.util.Locale;
+          import java.util.Set;
+
+          public class ScheduleParser {
+
+              public static class Lesson {
+                  public int number;
+                  public String discipline;
+                  public String teacher1;
+                  public String teacher2;
+                  public String classroom1;
+                  public String classroom2;
+                  public String date;
+                  public int dayOfWeek;
+                  public int building;
+              }
+
+              public static class ParsedSchedule {
+                  public List<Lesson> lessons = new ArrayList<Lesson>();
+                  public Set<String> presentDates = new HashSet<String>();
+                  public boolean hasAnyDate = false;
+              }
+
+              public static boolean isValid(String s) {
+                  if (s == null) return false;
+                  String t = s.trim();
+                  if (t.isEmpty()) return false;
+                  if (t.equalsIgnoreCase("None")) return false;
+                  if (t.equalsIgnoreCase("None None")) return false;
+                  if (t.equalsIgnoreCase("null")) return false;
+                  return true;
+              }
+
+              public static String formatRoom(Lesson l) {
+                  String c1 = isValid(l.classroom1) ? l.classroom1.trim() : "";
+                  String c2 = isValid(l.classroom2) ? l.classroom2.trim() : "";
+                  if (!c1.isEmpty() && !c2.isEmpty() && !c1.equals(c2)) {
+                      return c1 + "/" + c2;
+                  }
+                  if (!c1.isEmpty()) return c1;
+                  return c2;
+              }
+
+              public static String formatTeachers(Lesson l) {
+                  String t1 = isValid(l.teacher1) ? l.teacher1.trim() : "";
+                  String t2 = isValid(l.teacher2) ? l.teacher2.trim() : "";
+                  if (!t1.isEmpty() && !t2.isEmpty() && !t1.equals(t2)) {
+                      return t1 + ", " + t2;
+                  }
+                  if (!t1.isEmpty()) return t1;
+                  return t2;
+              }
+
+              public static String shorten(String raw, boolean enabled) {
+                  if (raw == null) return "";
+                  String s = raw.trim();
+                  if (!enabled) return s;
+
+                  String suffix = "";
+                  int open = s.lastIndexOf('(');
+                  int close = s.lastIndexOf(')');
+                  if (open > 0 && close > open) {
+                      String inside = s.substring(open + 1, close).trim().toLowerCase(Locale.ROOT);
+                      String base = s.substring(0, open).trim();
+                      if (inside.contains("консультац")) {
+                          suffix = " (конс.)";
+                          s = base;
+                      } else if (inside.contains("экзамен")) {
+                          suffix = " (экз.)";
+                          s = base;
+                      } else if (inside.contains("диф")) {
+                          suffix = " (д/з)";
+                          s = base;
+                      } else if (inside.contains("зачет") || inside.contains("зачёт")) {
+                          suffix = " (зач.)";
+                          s = base;
+                      }
+                  }
+
+                  String low = s.toLowerCase(Locale.ROOT);
+                  if (low.equals("элементы высшей математики")) s = "Вышмат";
+                  else if (low.equals("основы алгоритмизации и программирования")) s = "ОАиП";
+                  else if (low.equals("операционные системы и среды")) s = "ОС и среды";
+                  else if (low.startsWith("иностранный язык")) s = "Ин. яз.";
+                  else if (low.startsWith("физическая культура")) s = "Физ-ра";
+                  else if (low.equals("безопасность жизнедеятельности")) s = "БЖД";
+                  else if (low.equals("компьютерные сети")) s = "Комп. сети";
+                  else if (low.startsWith("дискретная математика")) s = "Дискр. мат.";
+                  else if (low.equals("архитектура аппаратных средств")) s = "Архит. АС";
+                  else if (low.equals("информационные технологии")) s = "Инф. тех.";
+                  else if (low.equals("история россии")) s = "История";
+                  else if (low.startsWith("основы проектирования баз данных")) s = "Базы данных";
+                  else if (low.startsWith("разработка мобильных приложений")) s = "Моб. прил.";
+                  else if (low.startsWith("поддержка и тестирование")) s = "Тестирование";
+                  else {
+                      s = s.replace(" в профессиональной деятельности", "");
+                  }
+
+                  return s + suffix;
+              }
+
+              public static ParsedSchedule parseAll(String json) {
+                  ParsedSchedule ps = new ParsedSchedule();
+                  if (json == null || json.trim().isEmpty()) return ps;
+                  try {
+                      JSONObject root = new JSONObject(json);
+                      JSONArray arr = root.optJSONArray("schedule");
+                      if (arr == null) return ps;
+                      for (int i = 0; i < arr.length(); i++) {
+                          JSONObject o = arr.optJSONObject(i);
+                          if (o == null) continue;
+                          String rawDate = o.optString("date", "");
+                          String date10 = (rawDate != null && rawDate.length() >= 10 && !rawDate.equalsIgnoreCase("null"))
+                              ? rawDate.substring(0, 10)
+                              : "";
+                          if (!date10.isEmpty()) {
+                              ps.hasAnyDate = true;
+                              ps.presentDates.add(date10);
+                          }
+                          String disc = o.optString("discipline", "");
+                          if (!isValid(disc)) continue;
+
+                          Lesson l = new Lesson();
+                          l.number = o.optInt("number", 0);
+                          l.discipline = disc.trim();
+                          l.teacher1 = o.optString("teacher1", "");
+                          l.teacher2 = o.optString("teacher2", "");
+                          l.classroom1 = o.optString("classroom1", "");
+                          l.classroom2 = o.optString("classroom2", "");
+                          l.date = date10;
+                          l.dayOfWeek = o.optInt("dayofweek", 0);
+                          l.building = o.optInt("building", 0);
+                          ps.lessons.add(l);
+                      }
+                  } catch (Exception ignored) {
+                  }
+                  return ps;
+              }
+
+              public static List<Lesson> getLessonsForDay(ParsedSchedule ps, String targetDate, int targetDow) {
+                  List<Lesson> out = new ArrayList<Lesson>();
+                  for (int i = 0; i < ps.lessons.size(); i++) {
+                      Lesson l = ps.lessons.get(i);
+                      if (ps.hasAnyDate) {
+                          if (targetDate.equals(l.date)) {
+                              out.add(l);
+                          }
+                      } else {
+                          if (l.dayOfWeek == targetDow) {
+                              out.add(l);
+                          }
+                      }
+                  }
+                  Collections.sort(out, new Comparator<Lesson>() {
+                      @Override
+                      public int compare(Lesson a, Lesson b) {
+                          return a.number - b.number;
+                      }
+                  });
+                  return out;
+              }
+
+              public static String fetchJson(String groupName) throws Exception {
+                  String enc = URLEncoder.encode(groupName.trim(), "UTF-8").replace("+", "%20");
+                  URL url = new URL("https://schedule.kg-college.ru/api/getSchedule/group?groupname=" + enc);
+                  HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                  conn.setRequestMethod("GET");
+                  conn.setConnectTimeout(8000);
+                  conn.setReadTimeout(8000);
+                  conn.setRequestProperty("Accept", "application/json");
+                  try {
+                      int code = conn.getResponseCode();
+                      InputStream is = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
+                      StringBuilder sb = new StringBuilder();
+                      if (is != null) {
+                          BufferedReader br = new BufferedReader(new InputStreamReader(is, "UTF-8"));
+                          try {
+                              String line;
+                              while ((line = br.readLine()) != null) {
+                                  sb.append(line).append('\n');
+                              }
+                          } finally {
+                              br.close();
+                          }
+                      }
+                      String body = sb.toString().trim();
+                      if (code < 200 || code >= 300) {
+                          try {
+                              JSONObject err = new JSONObject(body);
+                              if (err.has("message") && !err.isNull("message")) {
+                                  throw new Exception(err.getString("message"));
+                              }
+                          } catch (Exception inner) {
+                              if (inner.getMessage() != null && !inner.getMessage().isEmpty() && !body.startsWith("{")) {
+                                  throw new Exception("HTTP " + code);
+                              }
+                              if (inner.getMessage() != null && body.startsWith("{") && !inner.getMessage().startsWith("Value ")) {
+                                  throw inner;
+                              }
+                          }
+                          throw new Exception("HTTP " + code);
+                      }
+                      JSONObject check = new JSONObject(body);
+                      if (check.has("message") && !check.isNull("message")) {
+                          String msg = check.optString("message", "");
+                          if (!msg.isEmpty()) throw new Exception(msg);
+                      }
+                      if (!check.has("schedule")) {
+                          throw new Exception("Пустой ответ API");
+                      }
+                      return body;
+                  } finally {
+                      conn.disconnect();
+                  }
+              }
+          }
+          EOF
+
+          cat << 'EOF' > proj/src/ru/kgpk/widget/ScheduleWidgetProvider.java
+          package ru.kgpk.widget;
+
+          import android.app.AlarmManager;
+          import android.app.PendingIntent;
+          import android.appwidget.AppWidgetManager;
+          import android.appwidget.AppWidgetProvider;
+          import android.content.ComponentName;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.graphics.Color;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.view.View;
+          import android.widget.RemoteViews;
+          import android.widget.Toast;
+          import java.text.SimpleDateFormat;
+          import java.util.Calendar;
+          import java.util.List;
+          import java.util.Locale;
+
+          public class ScheduleWidgetProvider extends AppWidgetProvider {
+
+              public static final String ACTION_REFRESH = "ru.kgpk.widget.ACTION_REFRESH";
+              public static final String ACTION_TICK = "ru.kgpk.widget.ACTION_TICK";
+              private static final long STALE_MS = 20L * 60L * 1000L;
+              private static final long TICK_MS = 2L * 60L * 1000L;
+
+              private static final int[] PAIR_IDS = new int[]{
+                  R.id.tv_pair_1, R.id.tv_pair_2, R.id.tv_pair_3, R.id.tv_pair_4,
+                  R.id.tv_pair_5, R.id.tv_pair_6, R.id.tv_pair_7, R.id.tv_pair_8
+              };
+
+              private static final String[] DAY_SHORT = new String[]{
+                  "", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"
+              };
+
+              @Override
+              public void onReceive(Context context, Intent intent) {
+                  String action = intent != null ? intent.getAction() : null;
+                  if (ACTION_REFRESH.equals(action)) {
+                      final PendingResult pr = goAsync();
+                      fetchAndUpdateAsync(context.getApplicationContext(), true, pr);
+                  } else if (ACTION_TICK.equals(action)) {
+                      Context appCtx = context.getApplicationContext();
+                      if (isStale(appCtx)) {
+                          final PendingResult pr = goAsync();
+                          fetchAndUpdateAsync(appCtx, false, pr);
+                      } else {
+                          updateAll(appCtx);
+                          scheduleNextTick(appCtx);
+                      }
+                  } else if (AppWidgetManager.ACTION_APPWIDGET_UPDATE.equals(action)) {
+                      Context appCtx = context.getApplicationContext();
+                      updateAll(appCtx);
+                      if (isStale(appCtx)) {
+                          final PendingResult pr = goAsync();
+                          fetchAndUpdateAsync(appCtx, false, pr);
+                      } else {
+                          scheduleNextTick(appCtx);
+                      }
+                  } else {
+                      super.onReceive(context, intent);
+                  }
+              }
+
+              @Override
+              public void onDisabled(Context context) {
+                  super.onDisabled(context);
+                  AlarmManager am = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
+                  if (am != null) {
+                      Intent i = new Intent(context, ScheduleWidgetProvider.class);
+                      i.setAction(ACTION_TICK);
+                      PendingIntent pi = PendingIntent.getBroadcast(
+                          context, 1001, i, PendingIntent.FLAG_NO_CREATE | PendingIntent.FLAG_IMMUTABLE
+                      );
+                      if (pi != null) {
+                          am.cancel(pi);
+                      }
+                  }
+              }
+
+              private static boolean isStale(Context ctx) {
+                  String cached = Prefs.getCachedJson(ctx);
+                  if (cached.isEmpty()) return true;
+                  return (System.currentTimeMillis() - Prefs.getLastFetchTs(ctx)) > STALE_MS;
+              }
+
+              public static void scheduleNextTick(Context ctx) {
+                  AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
+                  if (am == null) return;
+                  Intent i = new Intent(ctx, ScheduleWidgetProvider.class);
+                  i.setAction(ACTION_TICK);
+                  PendingIntent pi = PendingIntent.getBroadcast(
+                      ctx, 1001, i, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                  );
+                  am.set(AlarmManager.RTC, System.currentTimeMillis() + TICK_MS, pi);
+              }
+
+              private static void fetchAndUpdateAsync(final Context appCtx, final boolean showToast, final PendingResult pr) {
+                  new Thread(new Runnable() {
+                      @Override
+                      public void run() {
+                          String toastMsg = null;
+                          try {
+                              String group = Prefs.getGroup(appCtx);
+                              String json = ScheduleParser.fetchJson(group);
+                              Prefs.saveCache(appCtx, json, System.currentTimeMillis());
+                              if (showToast) toastMsg = "Расписание обновлено";
+                          } catch (Exception e) {
+                              String err = e.getMessage() != null ? e.getMessage() : "нет связи";
+                              Prefs.saveError(appCtx, err);
+                              if (showToast) toastMsg = "Ошибка: " + err;
+                          } finally {
+                              try {
+                                  updateAll(appCtx);
+                                  scheduleNextTick(appCtx);
+                              } catch (Exception ignored) {
+                              }
+                              if (toastMsg != null) {
+                                  final String msg = toastMsg;
+                                  new Handler(Looper.getMainLooper()).post(new Runnable() {
+                                      @Override
+                                      public void run() {
+                                          Toast.makeText(appCtx, msg, Toast.LENGTH_SHORT).show();
+                                      }
+                                  });
+                              }
+                              if (pr != null) {
+                                  pr.finish();
+                              }
+                          }
+                      }
+                  }).start();
+              }
+
+              public static void updateAll(Context ctx) {
+                  AppWidgetManager mgr = AppWidgetManager.getInstance(ctx);
+                  int[] ids = mgr.getAppWidgetIds(new ComponentName(ctx, ScheduleWidgetProvider.class));
+                  if (ids == null || ids.length == 0) return;
+                  RemoteViews rv = buildViews(ctx);
+                  for (int id : ids) {
+                      mgr.updateAppWidget(id, rv);
+                  }
+              }
+
+              private static int toDow(Calendar cal) {
+                  int d = cal.get(Calendar.DAY_OF_WEEK);
+                  return d == Calendar.SUNDAY ? 7 : d - 1;
+              }
+
+              private static String formatLeft(int min) {
+                  if (min < 60) return min + " мин";
+                  int h = min / 60;
+                  int m = min % 60;
+                  return m > 0 ? (h + " ч " + m + " мин") : (h + " ч");
+              }
+
+              private static String pluralPairs(int n) {
+                  int m100 = n % 100;
+                  int m10 = n % 10;
+                  if (m100 >= 11 && m100 <= 14) return n + " пар";
+                  if (m10 == 1) return n + " пара";
+                  if (m10 >= 2 && m10 <= 4) return n + " пары";
+                  return n + " пар";
+              }
+
+              private static RemoteViews buildViews(Context ctx) {
+                  RemoteViews rv = new RemoteViews(ctx.getPackageName(), R.layout.widget_schedule);
+
+                  Intent refreshIntent = new Intent(ctx, ScheduleWidgetProvider.class);
+                  refreshIntent.setAction(ACTION_REFRESH);
+                  PendingIntent refreshPi = PendingIntent.getBroadcast(
+                      ctx, 1, refreshIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                  );
+
+                  Intent openAppIntent = new Intent(ctx, MainActivity.class);
+                  openAppIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                  PendingIntent openAppPi = PendingIntent.getActivity(
+                      ctx, 2, openAppIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                  );
+
+                  rv.setOnClickPendingIntent(R.id.left_col, refreshPi);
+                  rv.setOnClickPendingIntent(R.id.btn_refresh, refreshPi);
+                  rv.setOnClickPendingIntent(R.id.right_col, openAppPi);
+                  rv.setOnClickPendingIntent(R.id.btn_settings, openAppPi);
+                  rv.setOnClickPendingIntent(R.id.layout_empty, openAppPi);
+
+                  SimpleDateFormat isoFmt = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
+                  SimpleDateFormat dmFmt = new SimpleDateFormat("dd.MM", Locale.US);
+                  SimpleDateFormat hmFmt = new SimpleDateFormat("HH:mm", Locale.US);
+
+                  String cached = Prefs.getCachedJson(ctx);
+                  long lastTs = Prefs.getLastFetchTs(ctx);
+                  String lastErr = Prefs.getLastError(ctx);
+                  String metaText = "";
+                  if (lastTs > 0) {
+                      String tStr = hmFmt.format(lastTs);
+                      metaText = lastErr.isEmpty() ? ("обн. " + tStr) : ("офлайн · " + tStr);
+                  } else if (!lastErr.isEmpty()) {
+                      metaText = "ошибка сети";
+                  }
+
+                  if (cached.isEmpty()) {
+                      rv.setViewVisibility(R.id.layout_content, View.GONE);
+                      rv.setViewVisibility(R.id.layout_empty, View.VISIBLE);
+                      rv.setTextViewText(R.id.tv_empty_title, lastErr.isEmpty() ? "Загрузка..." : "Нет данных");
+                      rv.setTextViewText(R.id.tv_empty_sub, lastErr.isEmpty() ? Prefs.getGroup(ctx) : lastErr);
+                      rv.setTextViewText(R.id.tv_empty_meta, "Нажми, чтобы открыть");
+                      return rv;
+                  }
+
+                  ScheduleParser.ParsedSchedule ps = ScheduleParser.parseAll(cached);
+                  Calendar todayCal = Calendar.getInstance();
+                  int todayDow = toDow(todayCal);
+                  String todayIso = isoFmt.format(todayCal.getTime());
+                  int nowMin = todayCal.get(Calendar.HOUR_OF_DAY) * 60 + todayCal.get(Calendar.MINUTE);
+
+                  boolean autoSwitch = Prefs.isAutoSwitch(ctx);
+                  int switchMin = Prefs.parseMinutes(Prefs.getSwitchTime(ctx));
+                  if (switchMin < 0) switchMin = 16 * 60 + 30;
+                  int sunSwitchMin = Prefs.parseMinutes(Prefs.getSunSwitch(ctx));
+                  if (sunSwitchMin < 0) sunSwitchMin = 16 * 60;
+                  boolean shorten = Prefs.isShorten(ctx);
+
+                  List<ScheduleParser.Lesson> todayLessons = ScheduleParser.getLessonsForDay(ps, todayIso, todayDow);
+                  boolean showTomorrow = false;
+
+                  if (todayDow == 7) {
+                      if (nowMin >= sunSwitchMin) showTomorrow = true;
+                  } else if (!todayLessons.isEmpty()) {
+                      ScheduleParser.Lesson last = todayLessons.get(todayLessons.size() - 1);
+                      int lastEnd = Prefs.getSafeBell(ctx, last.number)[1];
+                      if ((autoSwitch && nowMin >= lastEnd) || (!autoSwitch && nowMin >= switchMin)) {
+                          showTomorrow = true;
+                      }
+                  } else {
+                      if (nowMin >= switchMin) showTomorrow = true;
+                  }
+
+                  Calendar showCal = (Calendar) todayCal.clone();
+                  if (showTomorrow) {
+                      showCal.add(Calendar.DAY_OF_MONTH, 1);
+                  }
+                  int showDow = toDow(showCal);
+                  String showIso = isoFmt.format(showCal.getTime());
+                  String showDm = dmFmt.format(showCal.getTime());
+
+                  List<ScheduleParser.Lesson> lessons = ScheduleParser.getLessonsForDay(ps, showIso, showDow);
+                  boolean datePresent = !ps.hasAnyDate || ps.presentDates.contains(showIso);
+
+                  if (showDow == 7 || lessons.isEmpty()) {
+                      rv.setViewVisibility(R.id.layout_content, View.GONE);
+                      rv.setViewVisibility(R.id.layout_empty, View.VISIBLE);
+                      if (showDow == 7) {
+                          rv.setTextViewText(R.id.tv_empty_title, "Выходные");
+                          rv.setTextViewText(R.id.tv_empty_sub, Prefs.getGroup(ctx) + " · " + DAY_SHORT[showDow] + " " + showDm);
+                      } else if (ps.hasAnyDate && !datePresent) {
+                          rv.setTextViewText(R.id.tv_empty_title, "Ждём расписание");
+                          rv.setTextViewText(R.id.tv_empty_sub, DAY_SHORT[showDow] + " " + showDm + " ещё нет на сайте");
+                      } else {
+                          rv.setTextViewText(R.id.tv_empty_title, "Выходные");
+                          rv.setTextViewText(R.id.tv_empty_sub, (showTomorrow ? "Завтра пар нет" : "Сегодня пар нет") + " · " + DAY_SHORT[showDow] + " " + showDm);
+                      }
+                      rv.setTextViewText(R.id.tv_empty_meta, metaText);
+                      return rv;
+                  }
+
+                  rv.setViewVisibility(R.id.layout_content, View.VISIBLE);
+                  rv.setViewVisibility(R.id.layout_empty, View.GONE);
+
+                  int n = lessons.size();
+                  int firstStart = Prefs.getSafeBell(ctx, lessons.get(0).number)[0];
+                  int lastEnd = Prefs.getSafeBell(ctx, lessons.get(n - 1).number)[1];
+                  int daySpan = lastEnd - firstStart;
+                  int dayPct = daySpan > 0 ? Math.max(0, Math.min(100, (nowMin - firstStart) * 100 / daySpan)) : 0;
+
+                  int activeIdx = 0;
+                  int nextIdx = n > 1 ? 1 : -1;
+                  boolean allDone = false;
+                  String statusText = "ПАРА " + lessons.get(0).number;
+                  String heroText = ScheduleParser.shorten(lessons.get(0).discipline, shorten);
+                  String roomText = ScheduleParser.formatRoom(lessons.get(0));
+                  String subText = DAY_SHORT[showDow] + " · " + showDm;
+                  int progress = 0;
+                  String barCaption = "";
+
+                  if (showTomorrow) {
+                      activeIdx = 0;
+                      nextIdx = n > 1 ? 1 : -1;
+                      statusText = "ЗАВТРА";
+                      subText = DAY_SHORT[showDow] + " · " + showDm + " · в " + Prefs.formatTime(firstStart);
+                      progress = (todayDow == 7) ? 0 : 100;
+                      barCaption = (todayDow == 7)
+                          ? ("Завтра " + pluralPairs(n))
+                          : ("Сегодня всё · завтра " + pluralPairs(n));
+                  } else if (nowMin < firstStart) {
+                      activeIdx = 0;
+                      nextIdx = n > 1 ? 1 : -1;
+                      statusText = "ПАРА " + lessons.get(0).number;
+                      subText = DAY_SHORT[showDow] + " · " + showDm + " · в " + Prefs.formatTime(firstStart);
+                      progress = 0;
+                      barCaption = "до пары " + formatLeft(firstStart - nowMin) + " · " + pluralPairs(n);
+                  } else if (nowMin >= lastEnd) {
+                      allDone = true;
+                      activeIdx = -1;
+                      nextIdx = -1;
+                      statusText = "ПАРЫ ВСЁ";
+                      heroText = "Свободен";
+                      roomText = "";
+                      subText = DAY_SHORT[showDow] + " · " + showDm + " · конец в " + Prefs.formatTime(lastEnd);
+                      progress = 100;
+                      barCaption = "учебный день завершён";
+                  } else {
+                      for (int i = 0; i < n; i++) {
+                          ScheduleParser.Lesson l = lessons.get(i);
+                          int[] b = Prefs.getSafeBell(ctx, l.number);
+                          if (nowMin >= b[0] && nowMin < b[1]) {
+                              activeIdx = i;
+                              nextIdx = (i + 1 < n) ? i + 1 : -1;
+                              statusText = "ПАРА " + l.number;
+                              heroText = ScheduleParser.shorten(l.discipline, shorten);
+                              roomText = ScheduleParser.formatRoom(l);
+                              subText = DAY_SHORT[showDow] + " · " + showDm + " · " + Prefs.formatTime(b[0]) + "–" + Prefs.formatTime(b[1]);
+                              progress = Math.max(0, Math.min(100, (nowMin - b[0]) * 100 / Math.max(1, b[1] - b[0])));
+                              barCaption = "до конца " + formatLeft(b[1] - nowMin) + " · день " + dayPct + "%";
+                              break;
+                          }
+                          if (i + 1 < n) {
+                              ScheduleParser.Lesson nl = lessons.get(i + 1);
+                              int[] nb = Prefs.getSafeBell(ctx, nl.number);
+                              if (nowMin >= b[1] && nowMin < nb[0]) {
+                                  int gap = nb[0] - b[1];
+                                  activeIdx = i + 1;
+                                  nextIdx = (i + 2 < n) ? i + 2 : -1;
+                                  statusText = gap >= 20 ? "БОЛ. ПЕРЕМЕНА" : "ПЕРЕМЕНА";
+                                  heroText = ScheduleParser.shorten(nl.discipline, shorten);
+                                  roomText = ScheduleParser.formatRoom(nl);
+                                  subText = "Пара " + nl.number + " · начало в " + Prefs.formatTime(nb[0]);
+                                  progress = Math.max(0, Math.min(100, (nowMin - b[1]) * 100 / Math.max(1, gap)));
+                                  barCaption = "до пары " + formatLeft(nb[0] - nowMin) + " · день " + dayPct + "%";
+                                  break;
+                              }
+                          }
+                      }
+                  }
+
+                  if (roomText.isEmpty()) {
+                      rv.setViewVisibility(R.id.tv_room, View.GONE);
+                  } else {
+                      rv.setViewVisibility(R.id.tv_room, View.VISIBLE);
+                      rv.setTextViewText(R.id.tv_room, "каб. " + roomText);
+                  }
+                  rv.setTextViewText(R.id.tv_status, statusText);
+                  rv.setTextViewText(R.id.tv_hero, heroText);
+                  rv.setTextViewText(R.id.tv_sub, subText);
+                  rv.setProgressBar(R.id.progress_bar, 100, progress, false);
+                  rv.setTextViewText(R.id.tv_bar_caption, barCaption);
+
+                  String nextStr;
+                  if (allDone) {
+                      nextStr = "Далее: всё, домой";
+                  } else if (nextIdx != -1) {
+                      ScheduleParser.Lesson nx = lessons.get(nextIdx);
+                      String nr = ScheduleParser.formatRoom(nx);
+                      nextStr = "Далее: " + ScheduleParser.shorten(nx.discipline, shorten) + (nr.isEmpty() ? "" : " (" + nr + ")");
+                  } else {
+                      nextStr = "Далее: последняя пара";
+                  }
+                  rv.setTextViewText(R.id.tv_next, nextStr);
+                  rv.setTextViewText(R.id.tv_meta, metaText);
+
+                  for (int i = 0; i < PAIR_IDS.length; i++) {
+                      if (i < n) {
+                          ScheduleParser.Lesson l = lessons.get(i);
+                          int endMin = Prefs.getSafeBell(ctx, l.number)[1];
+                          boolean isPast = !showTomorrow && nowMin >= endMin;
+                          boolean isActive = !allDone && i == activeIdx;
+                          String rm = ScheduleParser.formatRoom(l);
+                          String prefix = isActive ? "▸ " : "";
+                          String line = prefix + l.number + ". " + ScheduleParser.shorten(l.discipline, shorten) + (rm.isEmpty() ? "" : " (" + rm + ")");
+
+                          rv.setViewVisibility(PAIR_IDS[i], View.VISIBLE);
+                          rv.setTextViewText(PAIR_IDS[i], line);
+                          if (isActive) {
+                              rv.setTextColor(PAIR_IDS[i], Color.parseColor("#FFFFFFFF"));
+                          } else if (isPast) {
+                              rv.setTextColor(PAIR_IDS[i], Color.parseColor("#FF636366"));
+                          } else {
+                              rv.setTextColor(PAIR_IDS[i], Color.parseColor("#FFD1D1D6"));
+                          }
+                      } else {
+                          rv.setViewVisibility(PAIR_IDS[i], View.GONE);
+                      }
+                  }
+
+                  return rv;
+              }
+          }
+          EOF
+
+          cat << 'EOF' > proj/src/ru/kgpk/widget/MainActivity.java
+          package ru.kgpk.widget;
+
+          import android.app.Activity;
+          import android.content.Context;
+          import android.content.res.ColorStateList;
+          import android.graphics.Color;
+          import android.graphics.Typeface;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.text.InputType;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.widget.Button;
+          import android.widget.CheckBox;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import android.widget.Toast;
+          import java.text.SimpleDateFormat;
+          import java.util.Calendar;
+          import java.util.List;
+          import java.util.Locale;
+
+          public class MainActivity extends Activity {
+
+              private TextView statusText;
+              private LinearLayout previewContainer;
+              private EditText etGroup;
+              private CheckBox cbShorten;
+              private CheckBox cbAutoSwitch;
+              private EditText etSwitchTime;
+              private EditText etSunSwitch;
+              private final EditText[] etBells = new EditText[Prefs.DEFAULT_BELLS.length];
+
+              private static final String[] DAY_NAMES = new String[]{
+                  "", "Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"
+              };
+
+              private int dp(int v) {
+                  return Math.round(v * getResources().getDisplayMetrics().density);
+              }
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.setBackgroundColor(Color.parseColor("#FF000000"));
+                  scroll.setFillViewport(true);
+
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setFitsSystemWindows(true);
+                  root.setPadding(dp(16), dp(20), dp(16), dp(28));
+                  scroll.addView(root);
+
+                  // Header
+                  TextView title = new TextView(this);
+                  title.setText("Расписание КГПК");
+                  title.setTextColor(Color.WHITE);
+                  title.setTextSize(24);
+                  title.setTypeface(null, Typeface.BOLD);
+                  root.addView(title);
+
+                  TextView sub = new TextView(this);
+                  sub.setText("Виджет с автообновлением с сайта колледжа");
+                  sub.setTextColor(Color.parseColor("#FF8E8E93"));
+                  sub.setTextSize(13);
+                  LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                  );
+                  subLp.topMargin = dp(2);
+                  subLp.bottomMargin = dp(14);
+                  root.addView(sub, subLp);
+
+                  // Status card
+                  LinearLayout statusCard = makeCard();
+                  statusText = new TextView(this);
+                  statusText.setTextColor(Color.parseColor("#FFE5E5EA"));
+                  statusText.setTextSize(13);
+                  statusCard.addView(statusText);
+
+                  Button btnRefresh = new Button(this);
+                  btnRefresh.setText("Обновить с сайта сейчас");
+                  btnRefresh.setTextColor(Color.WHITE);
+                  btnRefresh.setAllCaps(false);
+                  btnRefresh.setBackgroundResource(R.drawable.btn_secondary_bg);
+                  LinearLayout.LayoutParams refLp = new LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, dp(42)
+                  );
+                  refLp.topMargin = dp(10);
+                  statusCard.addView(btnRefresh, refLp);
+                  root.addView(statusCard, cardParams());
+
+                  // Full schedule preview card
+                  previewContainer = makeCard();
+                  root.addView(previewContainer, cardParams());
+
+                  // Settings card
+                  LinearLayout settings = makeCard();
+                  TextView stTitle = new TextView(this);
+                  stTitle.setText("Настройки");
+                  stTitle.setTextColor(Color.WHITE);
+                  stTitle.setTextSize(17);
+                  stTitle.setTypeface(null, Typeface.BOLD);
+                  settings.addView(stTitle);
+
+                  settings.addView(makeLabel("Группа (как на сайте)"));
+                  etGroup = makeInput(Prefs.getGroup(this), InputType.TYPE_CLASS_TEXT);
+                  settings.addView(etGroup);
+
+                  cbShorten = makeCheckBox("Сокращать длинные названия в виджете", Prefs.isShorten(this));
+                  settings.addView(cbShorten);
+
+                  cbAutoSwitch = makeCheckBox("Переключать на завтра сразу после последней пары", Prefs.isAutoSwitch(this));
+                  settings.addView(cbAutoSwitch);
+
+                  settings.addView(makeLabel("Если галочка снята — переключать Пн–Сб с (ЧЧ:ММ)"));
+                  etSwitchTime = makeInput(Prefs.getSwitchTime(this), InputType.TYPE_CLASS_TEXT);
+                  settings.addView(etSwitchTime);
+
+                  settings.addView(makeLabel("В воскресенье показывать Пн с (ЧЧ:ММ)"));
+                  etSunSwitch = makeInput(Prefs.getSunSwitch(this), InputType.TYPE_CLASS_TEXT);
+                  settings.addView(etSunSwitch);
+
+                  TextView bellHeader = new TextView(this);
+                  bellHeader.setText("Звонки (проверь под свой колледж)");
+                  bellHeader.setTextColor(Color.WHITE);
+                  bellHeader.setTextSize(15);
+                  bellHeader.setTypeface(null, Typeface.BOLD);
+                  LinearLayout.LayoutParams bhLp = new LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                  );
+                  bhLp.topMargin = dp(14);
+                  settings.addView(bellHeader, bhLp);
+
+                  TextView bellHint = new TextView(this);
+                  bellHint.setText("В API сайта нет времени пар, поэтому по умолчанию стоят стандартные (по 90 мин). Меняй в формате 08:30-10:00.");
+                  bellHint.setTextColor(Color.parseColor("#FF8E8E93"));
+                  bellHint.setTextSize(12);
+                  settings.addView(bellHint);
+
+                  for (int i = 0; i < Prefs.DEFAULT_BELLS.length; i++) {
+                      LinearLayout row = new LinearLayout(this);
+                      row.setOrientation(LinearLayout.HORIZONTAL);
+                      LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                      );
+                      rLp.topMargin = dp(6);
+
+                      TextView lbl = new TextView(this);
+                      lbl.setText((i + 1) + " пара");
+                      lbl.setTextColor(Color.parseColor("#FFD1D1D6"));
+                      lbl.setTextSize(13);
+                      row.addView(lbl, new LinearLayout.LayoutParams(dp(72), ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                      EditText et = makeInput(Prefs.getBell(this, i + 1), InputType.TYPE_CLASS_TEXT);
+                      etBells[i] = et;
+                      row.addView(et, new LinearLayout.LayoutParams(0, dp(40), 1f));
+                      settings.addView(row, rLp);
+                  }
+
+                  Button btnSave = new Button(this);
+                  btnSave.setText("Сохранить и обновить виджет");
+                  btnSave.setTextColor(Color.WHITE);
+                  btnSave.setAllCaps(false);
+                  btnSave.setTypeface(null, Typeface.BOLD);
+                  btnSave.setBackgroundResource(R.drawable.btn_bg);
+                  LinearLayout.LayoutParams saveLp = new LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, dp(46)
+                  );
+                  saveLp.topMargin = dp(16);
+                  settings.addView(btnSave, saveLp);
+
+                  root.addView(settings, cardParams());
+
+                  TextView hint = new TextView(this);
+                  hint.setText("Как поставить виджет: зажми пустое место на экране → Виджеты → «Расписание КГПК».");
+                  hint.setTextColor(Color.parseColor("#FF8E8E93"));
+                  hint.setTextSize(12);
+                  LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                  );
+                  hLp.topMargin = dp(4);
+                  root.addView(hint, hLp);
+
+                  setContentView(scroll);
+
+                  btnRefresh.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          doFetch(true);
+                      }
+                  });
+
+                  btnSave.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          saveAndRefresh();
+                      }
+                  });
+
+                  renderPreview();
+
+                  if (Prefs.getCachedJson(this).isEmpty() || (System.currentTimeMillis() - Prefs.getLastFetchTs(this)) > 10L * 60L * 1000L) {
+                      doFetch(false);
+                  }
+              }
+
+              private LinearLayout makeCard() {
+                  LinearLayout c = new LinearLayout(this);
+                  c.setOrientation(LinearLayout.VERTICAL);
+                  c.setBackgroundResource(R.drawable.card_bg);
+                  c.setPadding(dp(14), dp(14), dp(14), dp(14));
+                  return c;
+              }
+
+              private LinearLayout.LayoutParams cardParams() {
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                  );
+                  lp.bottomMargin = dp(12);
+                  return lp;
+              }
+
+              private TextView makeLabel(String text) {
+                  TextView tv = new TextView(this);
+                  tv.setText(text);
+                  tv.setTextColor(Color.parseColor("#FFAEAEB2"));
+                  tv.setTextSize(12);
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                  );
+                  lp.topMargin = dp(10);
+                  lp.bottomMargin = dp(4);
+                  tv.setLayoutParams(lp);
+                  return tv;
+              }
+
+              private EditText makeInput(String value, int inputType) {
+                  EditText et = new EditText(this);
+                  et.setText(value);
+                  et.setInputType(inputType);
+                  et.setTextColor(Color.WHITE);
+                  et.setHintTextColor(Color.parseColor("#FF636366"));
+                  et.setTextSize(14);
+                  et.setBackgroundResource(R.drawable.input_bg);
+                  et.setPadding(dp(12), dp(8), dp(12), dp(8));
+                  et.setSingleLine(true);
+                  return et;
+              }
+
+              private CheckBox makeCheckBox(String text, boolean checked) {
+                  CheckBox cb = new CheckBox(this);
+                  cb.setText(text);
+                  cb.setChecked(checked);
+                  cb.setTextColor(Color.parseColor("#FFE5E5EA"));
+                  cb.setTextSize(13);
+                  cb.setButtonTintList(ColorStateList.valueOf(Color.parseColor("#FFFF3B30")));
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                  );
+                  lp.topMargin = dp(8);
+                  cb.setLayoutParams(lp);
+                  return cb;
+              }
+
+              private void saveAndRefresh() {
+                  String group = etGroup.getText().toString().trim();
+                  if (group.isEmpty()) group = Prefs.DEFAULT_GROUP;
+
+                  String sw = etSwitchTime.getText().toString().trim();
+                  if (Prefs.parseMinutes(sw) < 0) {
+                      Toast.makeText(this, "Неверное время переключения (нужно ЧЧ:ММ)", Toast.LENGTH_SHORT).show();
+                      return;
+                  }
+                  String ssw = etSunSwitch.getText().toString().trim();
+                  if (Prefs.parseMinutes(ssw) < 0) {
+                      Toast.makeText(this, "Неверное время для воскресенья (нужно ЧЧ:ММ)", Toast.LENGTH_SHORT).show();
+                      return;
+                  }
+
+                  String[] bells = new String[Prefs.DEFAULT_BELLS.length];
+                  for (int i = 0; i < bells.length; i++) {
+                      String b = etBells[i].getText().toString().trim();
+                      if (Prefs.parseBell(b) == null) {
+                          Toast.makeText(this, "Проверь звонки для " + (i + 1) + " пары (пример: 08:30-10:00)", Toast.LENGTH_SHORT).show();
+                          return;
+                      }
+                      bells[i] = b;
+                  }
+
+                  boolean groupChanged = !group.equals(Prefs.getGroup(this));
+                  Prefs.saveSettings(this, group, cbShorten.isChecked(), cbAutoSwitch.isChecked(), sw, ssw, bells);
+                  ScheduleWidgetProvider.updateAll(getApplicationContext());
+                  ScheduleWidgetProvider.scheduleNextTick(getApplicationContext());
+                  renderPreview();
+                  Toast.makeText(this, "Сохранено", Toast.LENGTH_SHORT).show();
+
+                  if (groupChanged) {
+                      doFetch(true);
+                  }
+              }
+
+              private void doFetch(final boolean showToast) {
+                  final Context appCtx = getApplicationContext();
+                  final String group = Prefs.getGroup(appCtx);
+                  statusText.setText("Обновление для " + group + "...");
+                  new Thread(new Runnable() {
+                      @Override
+                      public void run() {
+                          String errMsg = null;
+                          try {
+                              String json = ScheduleParser.fetchJson(group);
+                              Prefs.saveCache(appCtx, json, System.currentTimeMillis());
+                          } catch (Exception e) {
+                              errMsg = e.getMessage() != null ? e.getMessage() : "нет соединения";
+                              Prefs.saveError(appCtx, errMsg);
+                          }
+                          final String finalErr = errMsg;
+                          ScheduleWidgetProvider.updateAll(appCtx);
+                          ScheduleWidgetProvider.scheduleNextTick(appCtx);
+                          new Handler(Looper.getMainLooper()).post(new Runnable() {
+                              @Override
+                              public void run() {
+                                  if (isFinishing() || isDestroyed()) return;
+                                  renderPreview();
+                                  if (showToast) {
+                                      Toast.makeText(
+                                          MainActivity.this,
+                                          finalErr == null ? "Обновлено" : ("Ошибка: " + finalErr),
+                                          Toast.LENGTH_SHORT
+                                      ).show();
+                                  }
+                              }
+                          });
+                      }
+                  }).start();
+              }
+
+              private void renderPreview() {
+                  SimpleDateFormat dtFmt = new SimpleDateFormat("dd.MM HH:mm", Locale.US);
+                  SimpleDateFormat isoFmt = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
+                  SimpleDateFormat dmFmt = new SimpleDateFormat("dd.MM", Locale.US);
+
+                  long ts = Prefs.getLastFetchTs(this);
+                  String err = Prefs.getLastError(this);
+                  String grp = Prefs.getGroup(this);
+                  if (ts > 0) {
+                      String s = "Группа: " + grp + "\nОбновлено: " + dtFmt.format(ts);
+                      if (!err.isEmpty()) s += "\nПоследняя ошибка: " + err;
+                      statusText.setText(s);
+                  } else {
+                      statusText.setText("Группа: " + grp + (err.isEmpty() ? "\nЕщё не загружено" : ("\nОшибка: " + err)));
+                  }
+
+                  previewContainer.removeAllViews();
+                  String cached = Prefs.getCachedJson(this);
+                  if (cached.isEmpty()) {
+                      TextView tv = new TextView(this);
+                      tv.setText("Нажми «Обновить с сайта сейчас», чтобы загрузить пары.");
+                      tv.setTextColor(Color.parseColor("#FF8E8E93"));
+                      tv.setTextSize(13);
+                      previewContainer.addView(tv);
+                      return;
+                  }
+
+                  ScheduleParser.ParsedSchedule ps = ScheduleParser.parseAll(cached);
+                  Calendar cal = Calendar.getInstance();
+                  addDaySection(ps, cal, "Сегодня", isoFmt, dmFmt);
+                  cal.add(Calendar.DAY_OF_MONTH, 1);
+                  addDaySection(ps, cal, "Завтра", isoFmt, dmFmt);
+              }
+
+              private void addDaySection(
+                  ScheduleParser.ParsedSchedule ps,
+                  Calendar cal,
+                  String label,
+                  SimpleDateFormat isoFmt,
+                  SimpleDateFormat dmFmt
+              ) {
+                  int d = cal.get(Calendar.DAY_OF_WEEK);
+                  int dow = d == Calendar.SUNDAY ? 7 : d - 1;
+                  String iso = isoFmt.format(cal.getTime());
+                  String dm = dmFmt.format(cal.getTime());
+
+                  TextView hdr = new TextView(this);
+                  hdr.setText(label + " · " + DAY_NAMES[dow] + " (" + dm + ")");
+                  hdr.setTextColor(Color.parseColor("#FFFF3B30"));
+                  hdr.setTextSize(14);
+                  hdr.setTypeface(null, Typeface.BOLD);
+                  LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                  );
+                  if (previewContainer.getChildCount() > 0) hLp.topMargin = dp(12);
+                  hLp.bottomMargin = dp(4);
+                  previewContainer.addView(hdr, hLp);
+
+                  List<ScheduleParser.Lesson> list = ScheduleParser.getLessonsForDay(ps, iso, dow);
+                  boolean datePresent = !ps.hasAnyDate || ps.presentDates.contains(iso);
+
+                  if (dow == 7 || list.isEmpty()) {
+                      TextView empty = new TextView(this);
+                      if (dow == 7) {
+                          empty.setText("Выходной");
+                      } else if (ps.hasAnyDate && !datePresent) {
+                          empty.setText("На эту дату расписания ещё нет на сайте");
+                      } else {
+                          empty.setText("Пар нет");
+                      }
+                      empty.setTextColor(Color.parseColor("#FF8E8E93"));
+                      empty.setTextSize(13);
+                      previewContainer.addView(empty);
+                      return;
+                  }
+
+                  for (int i = 0; i < list.size(); i++) {
+                      ScheduleParser.Lesson l = list.get(i);
+                      int[] bell = Prefs.getSafeBell(this, l.number);
+                      String room = ScheduleParser.formatRoom(l);
+                      String teachers = ScheduleParser.formatTeachers(l);
+
+                      StringBuilder sb = new StringBuilder();
+                      sb.append(l.number).append(". ").append(l.discipline);
+                      sb.append("\n    ").append(Prefs.formatTime(bell[0])).append("–").append(Prefs.formatTime(bell[1]));
+                      if (!room.isEmpty()) sb.append(" · каб. ").append(room);
+                      if (l.building > 0) sb.append(" · корп. ").append(l.building);
+                      if (!teachers.isEmpty()) sb.append("\n    ").append(teachers);
+
+                      TextView tv = new TextView(this);
+                      tv.setText(sb.toString());
+                      tv.setTextColor(Color.parseColor("#FFE5E5EA"));
+                      tv.setTextSize(13);
+                      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                      );
+                      lp.bottomMargin = dp(6);
+                      previewContainer.addView(tv, lp);
+                  }
+              }
+          }
+          EOF
+
+          # Compile resources
+          "$BT/aapt2" compile --dir proj/res -o build/res.zip
+          "$BT/aapt2" link \
+            -o build/unsigned.apk \
+            -I "$ANDROID_JAR" \
+            --manifest proj/AndroidManifest.xml \
+            --java proj/src \
+            --min-sdk-version 24 \
+            --target-sdk-version 34 \
+            --version-code 1 \
+            --version-name "1.0" \
+            --auto-add-overlay \
+            build/res.zip
+
+          # Compile Java (API 24+ compatible, no external deps)
+          javac -encoding UTF-8 -source 1.8 -target 1.8 -bootclasspath "$ANDROID_JAR" \
+            -d build/classes $(find proj/src -name '*.java')
+
+          jar cf build/classes.jar -C build/classes .
+          "$BT/d8" --min-api 24 --lib "$ANDROID_JAR" --output build/dex build/classes.jar
+
+          # Package classes.dex into APK
+          cp build/unsigned.apk build/unaligned.apk
+          python3 -c 'import zipfile; z=zipfile.ZipFile("build/unaligned.apk","a",zipfile.ZIP_DEFLATED); z.write("build/dex/classes.dex","classes.dex"); z.close()'
+
+          # Align and sign APK
+          "$BT/zipalign" -f -p 4 build/unaligned.apk build/aligned.apk
+          keytool -genkeypair -keystore build/debug.keystore \
+            -storepass android -alias androiddebugkey -keypass android \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=KGPK Widget,O=Personal,C=RU"
+
+          "$BT/apksigner" sign \
+            --ks build/debug.keystore \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --out build/KGPK-IS21-Widget.apk \
+            build/aligned.apk
+
+          "$BT/apksigner" verify build/KGPK-IS21-Widget.apk
+          ls -lh build/KGPK-IS21-Widget.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: KGPK-IS21-Widget-APK
+          path: build/KGPK-IS21-Widget.apk
